@@ -62,6 +62,14 @@
                mapper built by the same createMapper call after the ledger;
                "finalized" and "localized" are the space's own mapper right
                after u.setup and after localization
+      --split-space-setup  time the sub-steps of the space setup on a
+               throw-away mapper before the real setup (diagnostic): ledger
+               stages "space split: createMapper interfaces only
+               (unfinalized)", "...: createMapper with bc (unfinalized)",
+               "...: finalize", "...: Dirichlet values (interpolation)" and
+               "...: probe released". The probe mapper and Dirichlet values
+               are compared with those of the real setup (free, boundary and
+               total size, number of fixed values)
       --check-mapper  (needs --sparse-mapper) compare the mapper query by
                query with a dense twin built by the same calls, and again
                after an extra localization; aborts on the first difference
@@ -135,6 +143,7 @@ int main(int argc, char *argv[])
     bool lazy = false, sink = false, localNumbering = false, rendezvous = false;
     bool sparseMapper = false, checkMapper = false;
     bool serialPartition = false, checkPartition = false, weightByDofs = false;
+    bool splitSpaceSetup = false;
     std::string partition("block");
     std::string petscOpts("-ksp_type cg -pc_type gamg -ksp_rtol 1e-10"
                           " -pc_gamg_aggressive_square_graph false -pc_gamg_threshold 0.02");
@@ -154,6 +163,7 @@ int main(int argc, char *argv[])
     cmd.addSwitch("rendezvous", "Distributed dof ownership/rows (needs --local; required with a geometric partition on several ranks unless --serial-partition)", rendezvous);
     cmd.addSwitch("sink", "Assemble directly into PETSc (no gismo matrix/rhs)", sink);
     cmd.addSwitch("sparse-mapper", "Opt-in sparse gsDofMapper storage (gsFeSpace::setMapperStorage)", sparseMapper);
+    cmd.addSwitch("split-space-setup", "Time the sub-steps of the space setup on a throw-away mapper before the real setup (diagnostic, adds its own ledger stages)", splitSpaceSetup);
     cmd.addSwitch("check-mapper", "With --sparse-mapper: after the run, compare the mapper with a dense twin built by the same calls (aborts on the first difference)", checkMapper);
     cmd.addSwitch("serial-partition", "Geometric partition: every rank runs the whole pass A (serial gsGeometricPartitioner constructor) instead of splitting it over the ranks (the default parallel constructor needs --rendezvous on several ranks)", serialPartition);
     cmd.addSwitch("weight-by-dofs", "Geometric partition: weight each element by its free-DOF count (gsGeometricPartitioner::Options::weightByDofs)", weightByDofs);
@@ -233,9 +243,59 @@ int main(int argc, char *argv[])
     auto u_ex = ev.getVariable(ms, G);
 
     if (sparseMapper) u.setMapperStorage(gsDofMapper::storage::sparse);
+
+    // Probe: the steps of gsFeSpace::setup(bc, dirichlet::interpolation, 0)
+    // on a separate space and mapper, one ledger stage each. Sizes are kept
+    // as integers so that everything can be released before the real setup.
+    index_t probeFree = 0, probeBoundary = 0, probeSize = 0, probeFixed = 0;
+    if (splitSpaceSetup)
+    {
+        {
+            const gsBoundaryConditions<> noBc;
+            const gsDofMapper ifaceOnly = createMapper(mb, noBc, 1, u.id(), /*conforming=*/true,
+                                                       /*finalize=*/false, u.mapperStorage());
+            L.stage("space split: createMapper interfaces only (unfinalized)");
+        }
+
+        gsExprAssembler<> Ap(1,1);
+        gsExprAssembler<>::space up = Ap.getSpace(mb);
+        up.setInterfaceCont(0);
+        gsDofMapper pm = createMapper(mb, bc, 1, up.id(), /*conforming=*/true,
+                                      /*finalize=*/false, u.mapperStorage());
+        L.stage("space split: createMapper with bc (unfinalized)");
+
+        pm.finalize();
+        L.stage("space split: finalize");
+
+        // gsDirichletValues reads the mapper from, and writes the values to,
+        // the space; it modifies the space through a const reference itself
+        const_cast<gsDofMapper &>(up.mapper()) = give(pm);
+        gsDirichletValues(bc, dirichlet::interpolation, up);
+        L.stage("space split: Dirichlet values (interpolation)");
+
+        probeFree     = up.mapper().freeSize();
+        probeBoundary = up.mapper().boundarySize();
+        probeSize     = up.mapper().size();
+        probeFixed    = up.fixedPart().size();
+    }
+    if (splitSpaceSetup) L.stage("space split: probe released");
+
     u.setup(bc, dirichlet::interpolation, 0);
     const index_t N = u.mapper().freeSize();
     L.stage("space setup (gsDofMapper + Dirichlet)");
+    if (splitSpaceSetup)
+    {
+        GISMO_ENSURE(probeFree == u.mapper().freeSize() && probeBoundary == u.mapper().boundarySize()
+                     && probeSize == u.mapper().size() && probeFixed == u.fixedPart().size(),
+                     "space split probe differs from the real setup: free " << probeFree << " vs "
+                     << u.mapper().freeSize() << ", boundary " << probeBoundary << " vs "
+                     << u.mapper().boundarySize() << ", size " << probeSize << " vs "
+                     << u.mapper().size() << ", fixed values " << probeFixed << " vs "
+                     << u.fixedPart().size());
+        if (0 == rank)
+            gsInfo << "space split: probe matches the real setup (free " << probeFree << ", boundary "
+                   << probeBoundary << ", size " << probeSize << ", fixed values " << probeFixed << ")\n";
+    }
     L.object("  gsDofMapper", memprobe::bytesOf(u.mapper()));
     L.object("  fixed (Dirichlet) dofs", memprobe::bytesOf(u.fixedPart()));
     const long long mapperBytesFinal = static_cast<long long>(u.mapper().nBytes());
