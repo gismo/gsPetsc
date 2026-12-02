@@ -211,6 +211,40 @@ insert-and-sum flow as the volume term applies.
    owns at least one partition and load stays balanced.
 
 
+## The Galerkin back-end gsPetscBackend
+
+`#include <gsPetsc/gsPetscBackend.h>`. The back-end of the distributed `gsGalerkinAssembler`; the contract it
+implements is in [Writing a back-end](../gsGalerkin/README.md#writing-a-back-end), the user code in
+[User code](../gsGalerkin/README.md#user-code).
+
+- **What it is.** The system is a PETSc AIJ Mat (built by `MatSetPreallocationCOO` / `MatSetValuesCOO`) and a
+  right-hand side Vec, solved by a KSP configured through the PETSc options database. It is filled through the push
+  contract from all OpenMP threads.
+- **Requirements.** `T` must be `PetscScalar` (`static_assert`). PETSc is initialised before construction and the
+  communicator is not `MPI_COMM_NULL`. It is neither copyable nor movable. Scope it so that it is destroyed before
+  `PetscFinalize()`; otherwise it leaks its handles and writes one warning.
+- **One right-hand side only.** `setLayout` refuses `numRhs != 1`.
+- **Kept across steps.** `zero()` (from `resetSystem`) keeps the Mat, the pattern and the KSP. The KSP is created
+  at the first `solve()` after the Mat was (re)built; only a `finalizePattern()` that grew the pattern, `clear()`,
+  `setLayout()` and the destructor destroy it.
+- **Options.** KSP and PC options are read once, by `KSPSetFromOptions()` at that first solve; options set later
+  take effect only after the next rebuilding `finalizePattern()`. Mat options are read once per rebuild of the Mat.
+  After new values PETSc sets the preconditioner up again; `-ksp_reuse_preconditioner` suppresses this. The initial
+  guess is zero.
+- **Solve result.** `solve` returns true iff the KSP converged, the same on every rank; a system without rows returns true
+  without a KSP. Non-convergence gives false
+  and throws nothing (`-ksp_error_if_not_converged` for a hard stop). An error inside PETSc aborts every rank
+  (`MPI_Abort`), e.g. PETSc's LU on a matrix with a missing diagonal entry (exit code 73).
+- **Handles.** `matrix()` and `rhs()` return the back-end's own `Mat` / `Vec`; they flush pending values and are
+  collective. The Mat handle is valid until the next `setLayout()`, `clear()`, a `finalizePattern()` that grew the
+  pattern, or the destruction.
+- **Memory.** Per stored nonzero 8 B for the value and 4 B for the local column index, plus 8 B per local row for
+  the row offsets, plus PETSc's own AIJ storage; the right-hand side is a local array of `rows.nLocal` values.
+  Transient: the pattern lists of `pushPattern()` (4 B per row and column index of each call, plus two counts), and
+  during `finalizePattern()` the expansion into (row, column) pairs (4 B per pair before duplicates are removed) and
+  the COO arrays (2 * sizeof(PetscInt) per nonzero, freed right after `MatSetPreallocationCOO`).
+- **Not available.** `setOperator` (matrix-free) refuses every call.
+
 ## TODO:
 
 - Weak and strong scaling
