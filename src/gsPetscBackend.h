@@ -66,8 +66,9 @@ namespace gismo
 /// Transient peaks: the pattern lists of pushPattern() (4 B per row and column
 /// index of each call, plus two counts, so O(E k) for E calls of k indices);
 /// during finalizePattern() additionally the expansion of those blocks into
-/// (row, column) pairs, 4 B per pair before duplicates are removed, and the COO
-/// arrays, 2 * sizeof(PetscInt) per nonzero, freed right after
+/// (row, column) pairs, 4 B per pair before duplicates are removed (the
+/// compaction briefly holds those pairs and the compacted column array, 4 B per
+/// nonzero, at once), and the COO arrays, 2 * sizeof(PetscInt) per nonzero, freed right after
 /// MatSetPreallocationCOO.
 ///
 /// Parallel semantics. The class lives on the communicator handed to the
@@ -386,7 +387,12 @@ public:
     /// nonzeros that does not fit PetscCount (decided on every rank by the same
     /// reduction; the announced blocks of that call are dropped). Cost
     /// O(P log Pr) for P expanded pairs, Pr of them in the longest row, plus
-    /// PETSc's COO set-up on a rebuild. Memory: see the class description for the
+    /// PETSc's COO set-up on a rebuild; the local passes run on the OpenMP
+    /// threads when more than one is available, with a result that does not
+    /// depend on their number. A call on a rank that holds a pattern and a Mat,
+    /// with no block announced since the last call, costs O(number of pattern
+    /// lists) locally plus the reduction (plus the rebuild from the held pattern
+    /// when another rank grew). Memory: see the class description for the
     /// transient peaks.
     void finalizePattern()
     {
@@ -394,73 +400,186 @@ public:
         GISMO_ASSERT(!omp_in_parallel(), "gsPetscBackend::finalizePattern: called inside a parallel region.");
         const std::size_t nR = static_cast<std::size_t>(m_nRowLocal);
         const bool hadPattern = (m_rowPtr.size() == nR + 1);
+        const int nth = omp_get_max_threads();
+        const std::ptrdiff_t nRs = static_cast<std::ptrdiff_t>(nR);
 
         std::vector<const std::vector<std::int32_t> *> streams;
+        bool idle = hadPattern && (m_A != nullptr) && m_ovPattern.empty();
         for (const std::vector<std::int32_t> & s : m_thPattern)
-            streams.push_back(&s);
-        streams.push_back(&m_ovPattern);
-
-        // Expand the blocks into pairs bucketed by row: count, prefix sum, fill.
-        std::vector<std::int64_t> ptr(nR + 1, 0);
-        if (hadPattern)
-            for (std::size_t r = 0; r < nR; ++r)
-                ptr[r + 1] = m_rowPtr[r + 1] - m_rowPtr[r];
-        for (const std::vector<std::int32_t> * s : streams)
-            for (std::size_t p = 0; p < s->size();)
-            {
-                const std::int32_t nr = (*s)[p], nc = (*s)[p + 1];
-                for (std::int32_t i = 0; i < nr; ++i)
-                    ptr[static_cast<std::size_t>((*s)[p + 2 + i]) + 1] += nc;
-                p += 2 + static_cast<std::size_t>(nr) + static_cast<std::size_t>(nc);
-            }
-        for (std::size_t r = 0; r < nR; ++r)
-            ptr[r + 1] += ptr[r];
-
-        std::vector<std::int32_t> col(static_cast<std::size_t>(ptr[nR]));
-        std::vector<std::int64_t> cur(ptr.begin(), ptr.end() - 1);
-        if (hadPattern)
-            for (std::size_t r = 0; r < nR; ++r)
-            {
-                std::copy(m_colLoc.begin() + m_rowPtr[r], m_colLoc.begin() + m_rowPtr[r + 1],
-                          col.begin() + cur[r]);
-                cur[r] += m_rowPtr[r + 1] - m_rowPtr[r];
-            }
-        for (const std::vector<std::int32_t> * s : streams)
-            for (std::size_t p = 0; p < s->size();)
-            {
-                const std::int32_t nr = (*s)[p], nc = (*s)[p + 1];
-                const std::int32_t * rws = s->data() + p + 2;
-                const std::int32_t * cls = rws + nr;
-                for (std::int32_t i = 0; i < nr; ++i)
-                {
-                    const std::size_t r = static_cast<std::size_t>(rws[i]);
-                    std::copy(cls, cls + nc, col.begin() + cur[r]);
-                    cur[r] += nc;
-                }
-                p += 2 + static_cast<std::size_t>(nr) + static_cast<std::size_t>(nc);
-            }
-        resetPatternLists();
-
-        // Sort and unique every row; the compaction runs in place (the write
-        // position never passes the start of the row being read).
-        std::vector<std::int64_t> newPtr(nR + 1, 0);
-        std::int64_t w = 0;
-        for (std::size_t r = 0; r < nR; ++r)
         {
-            const std::vector<std::int32_t>::iterator b = col.begin() + ptr[r], e = col.begin() + ptr[r + 1];
-            std::sort(b, e);
-            const std::vector<std::int32_t>::iterator u = std::unique(b, e);
-            if (col.begin() + w != b)
-                std::copy(b, u, col.begin() + w);
-            w += u - b;
-            newPtr[r + 1] = w;
+            streams.push_back(&s);
+            idle = idle && s.empty();
         }
-        col.resize(static_cast<std::size_t>(w));
-        col.shrink_to_fit();
-        ptr.clear();
-        ptr.shrink_to_fit();
-        cur.clear();
-        cur.shrink_to_fit();
+        streams.push_back(&m_ovPattern);
+        const std::ptrdiff_t nStreams = static_cast<std::ptrdiff_t>(streams.size());
+
+        // The result does not depend on the thread count: the counts are
+        // integer sums, the order in which blocks land in a row is erased by the
+        // sort, and the values, the compaction and the COO arrays are functions
+        // of the sorted, unique rows only. No floating-point reduction is involved.
+        std::vector<std::int32_t> col;
+        std::vector<std::int64_t> newPtr;
+        std::int64_t w = static_cast<std::int64_t>(m_colLoc.size());
+        if (idle)
+        {
+            resetPatternLists();
+        }
+        else
+        {
+            // Expand the blocks into pairs bucketed by row: count, prefix sum, fill.
+            std::vector<std::int64_t> ptr(nR + 1, 0);
+            if (nth > 1)
+            {
+                if (hadPattern)
+                {
+#pragma omp parallel for schedule(static)
+                    for (std::ptrdiff_t r = 0; r < nRs; ++r)
+                        ptr[static_cast<std::size_t>(r) + 1] = m_rowPtr[static_cast<std::size_t>(r) + 1]
+                                                               - m_rowPtr[static_cast<std::size_t>(r)];
+                }
+#pragma omp parallel for schedule(dynamic, 1)
+                for (std::ptrdiff_t si = 0; si < nStreams; ++si)
+                {
+                    const std::vector<std::int32_t> & s = *streams[static_cast<std::size_t>(si)];
+                    for (std::size_t p = 0; p < s.size();)
+                    {
+                        const std::int32_t nr = s[p], nc = s[p + 1];
+                        for (std::int32_t i = 0; i < nr; ++i)
+                        {
+                            std::int64_t & cnt = ptr[static_cast<std::size_t>(s[p + 2 + i]) + 1];
+#pragma omp atomic update
+                            cnt += nc;
+                        }
+                        p += 2 + static_cast<std::size_t>(nr) + static_cast<std::size_t>(nc);
+                    }
+                }
+            }
+            else
+            {
+                if (hadPattern)
+                    for (std::size_t r = 0; r < nR; ++r)
+                        ptr[r + 1] = m_rowPtr[r + 1] - m_rowPtr[r];
+                for (const std::vector<std::int32_t> * s : streams)
+                    for (std::size_t p = 0; p < s->size();)
+                    {
+                        const std::int32_t nr = (*s)[p], nc = (*s)[p + 1];
+                        for (std::int32_t i = 0; i < nr; ++i)
+                            ptr[static_cast<std::size_t>((*s)[p + 2 + i]) + 1] += nc;
+                        p += 2 + static_cast<std::size_t>(nr) + static_cast<std::size_t>(nc);
+                    }
+            }
+            for (std::size_t r = 0; r < nR; ++r)
+                ptr[r + 1] += ptr[r];
+
+            col.resize(static_cast<std::size_t>(ptr[nR]));
+            std::vector<std::int64_t> cur(ptr.begin(), ptr.end() - 1);
+            if (nth > 1)
+            {
+                if (hadPattern)
+                {
+#pragma omp parallel for schedule(static)
+                    for (std::ptrdiff_t r = 0; r < nRs; ++r)
+                    {
+                        const std::size_t ur = static_cast<std::size_t>(r);
+                        std::copy(m_colLoc.begin() + m_rowPtr[ur], m_colLoc.begin() + m_rowPtr[ur + 1],
+                                  col.begin() + cur[ur]);
+                        cur[ur] += m_rowPtr[ur + 1] - m_rowPtr[ur];
+                    }
+                }
+#pragma omp parallel for schedule(dynamic, 1)
+                for (std::ptrdiff_t si = 0; si < nStreams; ++si)
+                {
+                    const std::vector<std::int32_t> & s = *streams[static_cast<std::size_t>(si)];
+                    for (std::size_t p = 0; p < s.size();)
+                    {
+                        const std::int32_t nr = s[p], nc = s[p + 1];
+                        const std::int32_t * rws = s.data() + p + 2;
+                        const std::int32_t * cls = rws + nr;
+                        for (std::int32_t i = 0; i < nr; ++i)
+                        {
+                            std::int64_t & c = cur[static_cast<std::size_t>(rws[i])];
+                            std::int64_t pos;
+#pragma omp atomic capture
+                            { pos = c; c += nc; }
+                            std::copy(cls, cls + nc, col.begin() + pos);
+                        }
+                        p += 2 + static_cast<std::size_t>(nr) + static_cast<std::size_t>(nc);
+                    }
+                }
+            }
+            else
+            {
+                if (hadPattern)
+                    for (std::size_t r = 0; r < nR; ++r)
+                    {
+                        std::copy(m_colLoc.begin() + m_rowPtr[r], m_colLoc.begin() + m_rowPtr[r + 1],
+                                  col.begin() + cur[r]);
+                        cur[r] += m_rowPtr[r + 1] - m_rowPtr[r];
+                    }
+                for (const std::vector<std::int32_t> * s : streams)
+                    for (std::size_t p = 0; p < s->size();)
+                    {
+                        const std::int32_t nr = (*s)[p], nc = (*s)[p + 1];
+                        const std::int32_t * rws = s->data() + p + 2;
+                        const std::int32_t * cls = rws + nr;
+                        for (std::int32_t i = 0; i < nr; ++i)
+                        {
+                            const std::size_t r = static_cast<std::size_t>(rws[i]);
+                            std::copy(cls, cls + nc, col.begin() + cur[r]);
+                            cur[r] += nc;
+                        }
+                        p += 2 + static_cast<std::size_t>(nr) + static_cast<std::size_t>(nc);
+                    }
+            }
+            resetPatternLists();
+
+            newPtr.assign(nR + 1, 0);
+            if (nth > 1)
+            {
+                // Sort and unique every row inside its slice of col; the unique
+                // count goes to newPtr, then the rows are packed into a second
+                // array: an in-place compaction run in parallel could overwrite
+                // the unread entries of a neighbouring row.
+#pragma omp parallel for schedule(dynamic, 256)
+                for (std::ptrdiff_t r = 0; r < nRs; ++r)
+                {
+                    const std::size_t ur = static_cast<std::size_t>(r);
+                    const std::vector<std::int32_t>::iterator b = col.begin() + ptr[ur], e = col.begin() + ptr[ur + 1];
+                    std::sort(b, e);
+                    newPtr[ur + 1] = std::unique(b, e) - b;
+                }
+                for (std::size_t r = 0; r < nR; ++r)
+                    newPtr[r + 1] += newPtr[r];
+                w = newPtr[nR];
+                std::vector<std::int32_t> packed(static_cast<std::size_t>(w));
+#pragma omp parallel for schedule(static)
+                for (std::ptrdiff_t r = 0; r < nRs; ++r)
+                {
+                    const std::size_t ur = static_cast<std::size_t>(r);
+                    std::copy(col.begin() + ptr[ur], col.begin() + ptr[ur] + (newPtr[ur + 1] - newPtr[ur]),
+                              packed.begin() + newPtr[ur]);
+                }
+                col.swap(packed);
+            }
+            else
+            {
+                // Sort and unique every row; the compaction runs in place (the
+                // write position never passes the start of the row being read).
+                w = 0;
+                for (std::size_t r = 0; r < nR; ++r)
+                {
+                    const std::vector<std::int32_t>::iterator b = col.begin() + ptr[r], e = col.begin() + ptr[r + 1];
+                    std::sort(b, e);
+                    const std::vector<std::int32_t>::iterator u = std::unique(b, e);
+                    if (col.begin() + w != b)
+                        std::copy(b, u, col.begin() + w);
+                    w += u - b;
+                    newPtr[r + 1] = w;
+                }
+                col.resize(static_cast<std::size_t>(w));
+            }
+            col.shrink_to_fit();
+        }
 
         // One reduction: 0 nothing grew anywhere, 1 some rank rebuilds, 2 refused.
         const bool grown = (m_A == nullptr) || (!hadPattern) || (w != static_cast<std::int64_t>(m_colLoc.size()));
@@ -472,23 +591,30 @@ public:
         if (any == 0)
             return;
 
-        // Keep the values pushed so far: the new pattern contains the old one, row by row.
-        std::vector<T> vals(static_cast<std::size_t>(w), T(0));
-        if (hadPattern)
-            for (std::size_t r = 0; r < nR; ++r)
+        if (!idle)
+        {
+            // Keep the values pushed so far: the new pattern contains the old one, row by row.
+            std::vector<T> vals(static_cast<std::size_t>(w), T(0));
+            if (hadPattern)
             {
-                std::int64_t a = m_rowPtr[r];
-                const std::int64_t ae = m_rowPtr[r + 1];
-                for (std::int64_t b = newPtr[r]; b < newPtr[r + 1] && a < ae; ++b)
-                    if (m_colLoc[static_cast<std::size_t>(a)] == col[static_cast<std::size_t>(b)])
-                    {
-                        vals[static_cast<std::size_t>(b)] = m_values[static_cast<std::size_t>(a)];
-                        ++a;
-                    }
+#pragma omp parallel for schedule(static) if(nth > 1)
+                for (std::ptrdiff_t rr = 0; rr < nRs; ++rr)
+                {
+                    const std::size_t r = static_cast<std::size_t>(rr);
+                    std::int64_t a = m_rowPtr[r];
+                    const std::int64_t ae = m_rowPtr[r + 1];
+                    for (std::int64_t b = newPtr[r]; b < newPtr[r + 1] && a < ae; ++b)
+                        if (m_colLoc[static_cast<std::size_t>(a)] == col[static_cast<std::size_t>(b)])
+                        {
+                            vals[static_cast<std::size_t>(b)] = m_values[static_cast<std::size_t>(a)];
+                            ++a;
+                        }
+                }
             }
-        m_rowPtr.swap(newPtr);
-        m_colLoc.swap(col);
-        m_values.swap(vals);
+            m_rowPtr.swap(newPtr);
+            m_colLoc.swap(col);
+            m_values.swap(vals);
+        }
 
         PetscCallAbort(m_comm, KSPDestroy(&m_ksp));
         PetscCallAbort(m_comm, MatDestroy(&m_A));
@@ -499,12 +625,16 @@ public:
         {
             // PETSc may modify the COO arrays and keeps its own maps afterwards.
             std::vector<PetscInt> cooI(static_cast<std::size_t>(w)), cooJ(static_cast<std::size_t>(w));
-            for (std::size_t r = 0; r < nR; ++r)
+#pragma omp parallel for schedule(static) if(nth > 1)
+            for (std::ptrdiff_t rr = 0; rr < nRs; ++rr)
+            {
+                const std::size_t r = static_cast<std::size_t>(rr);
                 for (std::int64_t k = m_rowPtr[r]; k < m_rowPtr[r + 1]; ++k)
                 {
                     cooI[static_cast<std::size_t>(k)] = m_rowIds[r];
                     cooJ[static_cast<std::size_t>(k)] = m_colIds[static_cast<std::size_t>(m_colLoc[static_cast<std::size_t>(k)])];
                 }
+            }
             PetscCallAbort(m_comm, MatSetPreallocationCOO(m_A, static_cast<PetscCount>(w), cooI.data(), cooJ.data()));
         }
         m_nnz = static_cast<PetscCount>(w);
