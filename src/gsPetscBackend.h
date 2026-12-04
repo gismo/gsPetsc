@@ -66,9 +66,9 @@ namespace gismo
 /// Transient peaks: the pattern lists of pushPattern() (4 B per row and column
 /// index of each call, plus two counts, so O(E k) for E calls of k indices);
 /// during finalizePattern() additionally the expansion of those blocks into
-/// (row, column) pairs, 4 B per pair before duplicates are removed (the
-/// compaction briefly holds those pairs and the compacted column array, 4 B per
-/// nonzero, at once), and the COO arrays, 2 * sizeof(PetscInt) per nonzero, freed right after
+/// (row, column) pairs, 4 B per pair before duplicates are removed (with more than
+/// one thread the compaction briefly holds those pairs and the compacted column
+/// array, 4 B per nonzero, at once), and the COO arrays, 2 * sizeof(PetscInt) per nonzero, freed right after
 /// MatSetPreallocationCOO.
 ///
 /// Parallel semantics. The class lives on the communicator handed to the
