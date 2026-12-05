@@ -68,8 +68,10 @@ namespace gismo
 /// during finalizePattern() additionally the expansion of those blocks into
 /// (row, column) pairs, 4 B per pair before duplicates are removed (with more than
 /// one thread the compaction briefly holds those pairs and the compacted column
-/// array, 4 B per nonzero, at once), and the COO arrays, 2 * sizeof(PetscInt) per nonzero, freed right after
-/// MatSetPreallocationCOO.
+/// array, 4 B per nonzero, at once), while duplicates are removed a mark array of
+/// 4 B per local column and thread, freed before the compacted array is
+/// allocated, and the COO arrays, 2 * sizeof(PetscInt) per nonzero, freed right
+/// after MatSetPreallocationCOO.
 ///
 /// Parallel semantics. The class lives on the communicator handed to the
 /// constructor, which is neither duplicated nor owned (PETSc duplicates it
@@ -386,7 +388,8 @@ public:
     /// Refuses (GISMO_ENSURE) a call before setLayout(), and a local number of
     /// nonzeros that does not fit PetscCount (decided on every rank by the same
     /// reduction; the announced blocks of that call are dropped). Cost
-    /// O(P log Pr) for P expanded pairs, Pr of them in the longest row, plus
+    /// O(P + Z log U + C t) for P expanded pairs, Z unique ones, U of them in
+    /// the longest row, C local columns and t threads, plus
     /// PETSc's COO set-up on a rebuild; the local passes run on the OpenMP
     /// threads when more than one is available, with a result that does not
     /// depend on their number. A call on a rank that holds a pattern and a Mat,
@@ -534,20 +537,51 @@ public:
             resetPatternLists();
 
             newPtr.assign(nR + 1, 0);
+
+            // Duplicate removal per row: a stable pass over the row's slice of
+            // col keeps the first occurrence of every column, writing forward
+            // inside the slice, and only that unique prefix is sorted. mark[c]
+            // holds the last row in which column c was seen; the row index is
+            // the stamp and every row is visited once, so mark is never reset
+            // between rows. Cost per row: O(entries) for the mark pass and
+            // O(u log u) for the sort, u the number of unique columns. One
+            // slice of m_nColLocal marks per thread, allocated here because a
+            // bad_alloc inside a parallel region terminates the process.
+            const std::size_t nCol = static_cast<std::size_t>(m_nColLocal);
+            std::vector<std::int32_t> mark(nCol * static_cast<std::size_t>(nth), -1);
+            GISMO_ASSERT(std::all_of(col.begin(), col.end(),
+                                     [this](std::int32_t c) { return 0 <= c && c < m_nColLocal; }),
+                         "gsPetscBackend::finalizePattern: column index out of range.");
+            const auto uniqueRow = [&col, &ptr](std::size_t r, std::int32_t * seen) -> std::int64_t
+            {
+                const std::int32_t stamp = static_cast<std::int32_t>(r);
+                std::int32_t * const b = col.data() + ptr[r];
+                std::int32_t * const e = col.data() + ptr[r + 1];
+                std::int32_t * u = b;
+                for (const std::int32_t * it = b; it != e; ++it)
+                {
+                    const std::int32_t c = *it;
+                    if (seen[c] != stamp)
+                    {
+                        seen[c] = stamp;
+                        *u++ = c;
+                    }
+                }
+                std::sort(b, u);
+                return u - b;
+            };
             if (nth > 1)
             {
-                // Sort and unique every row inside its slice of col; the unique
-                // count goes to newPtr, then the rows are packed into a second
-                // array: an in-place compaction run in parallel could overwrite
-                // the unread entries of a neighbouring row.
-#pragma omp parallel for schedule(dynamic, 256)
+                // The unique count of every row goes to newPtr, then the rows are
+                // packed into a second array: an in-place compaction run in
+                // parallel could overwrite the unread entries of a neighbouring row.
+#pragma omp parallel for schedule(dynamic, 256) num_threads(nth)
                 for (std::ptrdiff_t r = 0; r < nRs; ++r)
                 {
                     const std::size_t ur = static_cast<std::size_t>(r);
-                    const std::vector<std::int32_t>::iterator b = col.begin() + ptr[ur], e = col.begin() + ptr[ur + 1];
-                    std::sort(b, e);
-                    newPtr[ur + 1] = std::unique(b, e) - b;
+                    newPtr[ur + 1] = uniqueRow(ur, mark.data() + nCol * static_cast<std::size_t>(omp_get_thread_num()));
                 }
+                std::vector<std::int32_t>().swap(mark);
                 for (std::size_t r = 0; r < nR; ++r)
                     newPtr[r + 1] += newPtr[r];
                 w = newPtr[nR];
@@ -563,19 +597,19 @@ public:
             }
             else
             {
-                // Sort and unique every row; the compaction runs in place (the
-                // write position never passes the start of the row being read).
+                // The compaction runs in place: the write position never passes
+                // the start of the row being read.
                 w = 0;
                 for (std::size_t r = 0; r < nR; ++r)
                 {
-                    const std::vector<std::int32_t>::iterator b = col.begin() + ptr[r], e = col.begin() + ptr[r + 1];
-                    std::sort(b, e);
-                    const std::vector<std::int32_t>::iterator u = std::unique(b, e);
+                    const std::int64_t u = uniqueRow(r, mark.data());
+                    const std::vector<std::int32_t>::iterator b = col.begin() + ptr[r];
                     if (col.begin() + w != b)
-                        std::copy(b, u, col.begin() + w);
-                    w += u - b;
+                        std::copy(b, b + u, col.begin() + w);
+                    w += u;
                     newPtr[r + 1] = w;
                 }
+                std::vector<std::int32_t>().swap(mark);
                 col.resize(static_cast<std::size_t>(w));
             }
             col.shrink_to_fit();
