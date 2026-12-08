@@ -224,7 +224,9 @@ implements is in [Writing a back-end](../gsGalerkin/README.md#writing-a-back-end
   communicator is not `MPI_COMM_NULL`. It is neither copyable nor movable. Scope it so that it is destroyed before
   `PetscFinalize()`; otherwise it leaks its handles and writes one warning.
 - **One right-hand side only.** `setLayout` refuses `numRhs != 1`.
-- **Kept across steps.** `zero()` (from `resetSystem`) keeps the Mat, the pattern and the KSP. The KSP is created
+- **Kept across steps.** `zero()` (from `resetSystem`) keeps the Mat, the pattern and the KSP. `zeroRhs()` (from `resetRhs`)
+  zeroes the right-hand side only and does not touch the Mat values, so when only right-hand side values are
+  pushed after it, the next `solve()` does not set the preconditioner up again. The KSP is created
   at the first `solve()` after the Mat was (re)built; only a `finalizePattern()` that grew the pattern, `clear()`,
   `setLayout()` and the destructor destroy it.
 - **Options.** KSP and PC options are read once, by `KSPSetFromOptions()` at that first solve; options set later

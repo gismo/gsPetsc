@@ -39,7 +39,7 @@ namespace gismo
 /// configured through the PETSc options database.
 ///
 /// The system is filled through the push contract (setLayout(), pushPattern(),
-/// finalizePattern(), push(), pushRhs(), zero(), clear(), finalize(),
+/// finalizePattern(), push(), pushRhs(), zero(), zeroRhs(), clear(), finalize(),
 /// updateGhosts(), setOperator()), documented at
 /// gsGalerkinAssembler::initSystem(Backend &, index_t): the assembler describes
 /// the distributed numbering once, announces the index blocks of its element
@@ -142,7 +142,11 @@ public:
     ///
     /// The pushed values are handed to PETSc first (finalize()), so the call is
     /// collective, must be made by every rank outside parallel regions, and
-    /// costs one reduction when nothing is pending.
+    /// costs one reduction when nothing is pending. An in-place change of the
+    /// returned Mat (MatScale(), MatShift(), ...) is kept until the matrix values
+    /// are handed to PETSc again, which a hand-over (finalize(), solve(), matrix(),
+    /// rhs()) does after a push() or zero() on any rank: the values held by the
+    /// back-end then overwrite the whole Mat. pushRhs() and zeroRhs() leave it.
     Mat matrix() const
     {
         ensureMat("matrix");
@@ -154,7 +158,11 @@ public:
     /// layout of matrix(). Valid until the next setLayout() or the destruction.
     /// Refuses (GISMO_ENSURE) a call while no Mat is held: before the first
     /// finalizePattern() and after clear() until the next one. Like matrix(), it
-    /// hands the pushed values to PETSc first and is collective.
+    /// hands the pushed values to PETSc first and is collective. An in-place change
+    /// of the returned Vec (VecScale(), VecAXPY(), ...) is kept until the right-hand
+    /// side is handed to PETSc again, which a hand-over does after a pushRhs(),
+    /// zero(), zeroRhs() or clear() on any rank: the Vec is then rebuilt from the
+    /// right-hand side held by the back-end. push() alone leaves it.
     Vec rhs() const
     {
         ensureMat("rhs");
@@ -172,7 +180,9 @@ public:
     /// rebuild of the Mat, by MatSetFromOptions() before the COO preallocation.
     /// The operator is set again at every call. After new values (pushes after
     /// zero()) PETSc sets the preconditioner up again, because the Mat has
-    /// changed; <tt>-ksp_reuse_preconditioner</tt> suppresses this. The initial
+    /// changed; <tt>-ksp_reuse_preconditioner</tt> suppresses this. zeroRhs()
+    /// leaves the Mat untouched, so after zeroRhs() followed by right-hand side
+    /// pushes only (no push()), the preconditioner is not set up again. The initial
     /// guess is zero. The KSP survives zero() and finalize(); only a
     /// finalizePattern() that grew the pattern, clear(), setLayout() and the
     /// destructor destroy it.
@@ -382,7 +392,7 @@ public:
     ///
     /// A rebuild keeps the values pushed so far (new entries are zero), destroys
     /// the KSP and the Mat and creates a new Mat with MatSetPreallocationCOO
-    /// (the Mat is never preallocated twice), and marks the values pending. The
+    /// (the Mat is never preallocated twice), and marks the matrix values pending. The
     /// right-hand side, the solution Vec and the VecScatter are untouched.
     ///
     /// Refuses (GISMO_ENSURE) a call before setLayout(), and a local number of
@@ -681,7 +691,7 @@ public:
                          && cs == m_colStart && ce == m_colStart + m_nColOwned,
                          "gsPetscBackend::finalizePattern: PETSc's ownership ranges differ from the layout's.");
         }
-        markPending();
+        markMatPending();
     }
 
     /// @brief Sets every matrix value and every right-hand side entry to zero
@@ -694,7 +704,21 @@ public:
         ensureLayout("zero");
         std::fill(m_values.begin(), m_values.end(), T(0));
         std::fill(m_rhsLoc.begin(), m_rhsLoc.end(), T(0));
-        markPending();
+        markMatPending();
+        markRhsPending();
+    }
+
+    /// @brief Sets every right-hand side entry to zero and marks the right-hand
+    /// side pending. The matrix values stay and are not handed to PETSc again, so
+    /// the Mat keeps its values and its PETSc object state; the Mat, the Vecs, the
+    /// pattern and the KSP stay. Not collective, not thread-safe (call outside
+    /// parallel regions). Refuses (GISMO_ENSURE) a back-end not used through
+    /// setLayout(). Cost O(rows.nLocal).
+    void zeroRhs()
+    {
+        ensureLayout("zeroRhs");
+        std::fill(m_rhsLoc.begin(), m_rhsLoc.end(), T(0));
+        markRhsPending();
     }
 
     /// @brief Drops the values, the pattern and the solver objects (Mat, KSP);
@@ -714,15 +738,22 @@ public:
         std::fill(m_rhsLoc.begin(), m_rhsLoc.end(), T(0));
         resetPatternLists();
         m_nnz = 0;
-        m_pending.store(false, std::memory_order_relaxed);
+        m_matPending.store(false, std::memory_order_relaxed);
+        // The Vec b survives clear(): the zeroed right-hand side still has to reach it.
+        markRhsPending();
     }
 
     /// @brief Hands the pushed values to PETSc: the matrix values and the
-    /// right-hand side. Collective; call outside parallel regions. Idempotent:
-    /// when no rank has pending values the call costs one reduction.
+    /// right-hand side, each only when some rank has changed it. Collective; call
+    /// outside parallel regions. Idempotent: when nothing is pending on any rank
+    /// the call costs one reduction.
     ///
     /// The ranks may differ in whether they have pending values (a rank without
-    /// elements pushes nothing), so one MPI_Allreduce decides. The local value
+    /// elements pushes nothing), so one MPI_Allreduce over the two flags (matrix,
+    /// right-hand side) decides, for each part separately and for all ranks alike.
+    /// After zeroRhs() and a vector-only assembly only the right-hand side is
+    /// handed over: the values of the Mat and its PETSc object state stay as they
+    /// were. The local value
     /// array holds this rank's whole contribution to every local entry, ghost
     /// rows included, and the matrix is set with INSERT_VALUES: every global entry
     /// becomes the sum over the ranks of their contributions, replacing what an
@@ -822,7 +853,7 @@ public:
     /// <tt>Ke[i + j * nr]</tt>. Every pair must be in the pattern
     /// (pushPattern() and finalizePattern() before): a missing pair is a
     /// GISMO_ASSERT failure and, in a build without assertions, is skipped,
-    /// never inserted. Zero values are added too. Marks the values pending; they
+    /// never inserted. Zero values are added too. Marks the matrix values pending; they
     /// reach PETSc at the next finalize(), matrix(), rhs() or solve(). Must be
     /// called after finalizePattern(). Cost O(nr nc log(row length)).
     void push(const index_t * rows, index_t nr, const index_t * cols, index_t nc, const T * Ke)
@@ -850,7 +881,7 @@ public:
                           Ke[static_cast<std::int64_t>(i) + static_cast<std::int64_t>(j) * nr]);
             }
         }
-        markPending();
+        markMatPending();
     }
 
     /// @brief Adds the element vector \a fe to the right-hand side rows
@@ -858,7 +889,7 @@ public:
     /// once; the additions are atomic.
     ///
     /// \a fe has \a nr entries; \a rhsCol must be 0 (GISMO_ASSERT). Marks the
-    /// values pending. Allowed before finalizePattern(). Must be called after
+    /// right-hand side pending. Allowed before finalizePattern(). Must be called after
     /// setLayout(), and every row index must lie in [0, rows.nLocal); both are
     /// checked by GISMO_ASSERT only. Cost O(nr).
     void pushRhs(const index_t * rows, index_t nr, const T * fe, index_t rhsCol)
@@ -871,7 +902,7 @@ public:
             GISMO_ASSERT(0 <= rows[i] && rows[i] < m_nRowLocal, "gsPetscBackend::pushRhs: row index out of range.");
             atomicAdd(m_rhsLoc[static_cast<std::size_t>(rows[i])], fe[i]);
         }
-        markPending();
+        markRhsPending();
     }
 
     /// @}
@@ -894,12 +925,18 @@ private:
         }
     }
 
-    // Marks values pending; reads first so that the common case writes nothing
-    // to the shared cache line.
-    void markPending() const
+    // Mark the matrix values, respectively the right-hand side, pending; they read first
+    // so that the common case writes nothing to the shared cache line.
+    void markMatPending() const
     {
-        if (!m_pending.load(std::memory_order_relaxed))
-            m_pending.store(true, std::memory_order_relaxed);
+        if (!m_matPending.load(std::memory_order_relaxed))
+            m_matPending.store(true, std::memory_order_relaxed);
+    }
+
+    void markRhsPending() const
+    {
+        if (!m_rhsPending.load(std::memory_order_relaxed))
+            m_rhsPending.store(true, std::memory_order_relaxed);
     }
 
     // Appends the block [nr, nc, rows..., cols...] to the stream \a dst.
@@ -926,20 +963,30 @@ private:
         std::vector<std::int32_t>().swap(m_ovPattern);
     }
 
-    // Hands the pending values to PETSc. Collective; see finalize().
+    // Hands the pending matrix values and the pending right-hand side to PETSc, each only
+    // when some rank has it pending. Collective; see finalize(). The two decisions are
+    // taken by one reduction over {matrix, rhs}: both the COO insertion and the Vec
+    // assembly are collective, so no collective call may depend on a rank-local flag.
     void flush() const
     {
         ensureMat("finalize");
-        int mine = m_pending.load(std::memory_order_relaxed) ? 1 : 0, any = 0;
-        MPI_Allreduce(&mine, &any, 1, MPI_INT, MPI_MAX, m_comm);
-        if (!any)
-            return;
-        PetscCallAbort(m_comm, MatSetValuesCOO(m_A, m_values.data(), INSERT_VALUES));
-        PetscCallAbort(m_comm, VecSet(m_b, PetscScalar(0)));
-        PetscCallAbort(m_comm, VecSetValues(m_b, m_nRowLocal, m_rowIds.data(), m_rhsLoc.data(), ADD_VALUES));
-        PetscCallAbort(m_comm, VecAssemblyBegin(m_b));
-        PetscCallAbort(m_comm, VecAssemblyEnd(m_b));
-        m_pending.store(false, std::memory_order_relaxed);
+        int mine[2] = {m_matPending.load(std::memory_order_relaxed) ? 1 : 0,
+                       m_rhsPending.load(std::memory_order_relaxed) ? 1 : 0};
+        int any[2] = {0, 0};
+        MPI_Allreduce(mine, any, 2, MPI_INT, MPI_MAX, m_comm);
+        if (any[0])
+        {
+            PetscCallAbort(m_comm, MatSetValuesCOO(m_A, m_values.data(), INSERT_VALUES));
+            m_matPending.store(false, std::memory_order_relaxed);
+        }
+        if (any[1])
+        {
+            PetscCallAbort(m_comm, VecSet(m_b, PetscScalar(0)));
+            PetscCallAbort(m_comm, VecSetValues(m_b, m_nRowLocal, m_rowIds.data(), m_rhsLoc.data(), ADD_VALUES));
+            PetscCallAbort(m_comm, VecAssemblyBegin(m_b));
+            PetscCallAbort(m_comm, VecAssemblyEnd(m_b));
+            m_rhsPending.store(false, std::memory_order_relaxed);
+        }
     }
 
     void ensureLayout(const char * caller) const
@@ -1064,7 +1111,8 @@ private:
         std::vector<PetscInt>().swap(m_colIds);
         m_thPattern.clear();
         std::vector<std::int32_t>().swap(m_ovPattern);
-        m_pending.store(false, std::memory_order_relaxed);
+        m_matPending.store(false, std::memory_order_relaxed);
+        m_rhsPending.store(false, std::memory_order_relaxed);
     }
 
     MPI_Comm   m_comm;      ///< not owned
@@ -1097,7 +1145,8 @@ private:
     /// Index blocks of pushPattern(): one stream per thread, sized outside parallel regions.
     std::vector<std::vector<std::int32_t>> m_thPattern;
     std::vector<std::int32_t> m_ovPattern; ///< blocks of nested teams and surplus threads, under a critical section
-    mutable std::atomic<bool> m_pending{false}; ///< values pushed since the last flush
+    mutable std::atomic<bool> m_matPending{false}; ///< matrix values (or a new Mat) not yet handed to PETSc
+    mutable std::atomic<bool> m_rhsPending{false}; ///< right-hand side changed since it was last handed to PETSc
 };
 
 } // namespace gismo
