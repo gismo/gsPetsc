@@ -23,8 +23,8 @@ if( (NOT GISMO_BUILD_LIB) )
 endif()
 
 if(NOT GISMO_WITH_MPI)
-  message(WARNING "Please enable MPI by setting -D GISMO_WITH_MPI=ON in order to use PETSc")
-endif(NOT GISMO_WITH_MPI)
+  message(FATAL_ERROR "gsPetsc needs MPI: configure with -D GISMO_WITH_MPI=ON.")
+endif()
 
 # FindPETSc.cmake ships with this module
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -48,9 +48,10 @@ set(gismo_MODULES ${gismo_MODULES} $<TARGET_OBJECTS:${PROJECT_NAME}>
 #Symlink include dir (in case your headers are in /src)
 execute_process( COMMAND ${CMAKE_COMMAND} -E create_symlink ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_BINARY_DIR}/${PROJECT_NAME})
 
-install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/${PROJECT_NAME}"
-  DESTINATION include/gismo
-  FILES_MATCHING PATTERN "*.h" )
+# The .hpp files are needed by a header-only build (GISMO_BUILD_LIB=OFF)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/src/"
+  DESTINATION include/gismo/${PROJECT_NAME}
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" )
 
 # Include directory
 set (GISMO_INCLUDE_DIRS ${GISMO_INCLUDE_DIRS} ${PETSC_INCLUDES}
