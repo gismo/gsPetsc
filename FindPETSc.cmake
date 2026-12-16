@@ -10,9 +10,14 @@ if(NOT DEFINED PETSC_DIR OR PETSC_DIR STREQUAL "")
     message(WARNING "PETSC_DIR is not set! Please specify the path to PETSc root directory.")
 endif()
 
-if(NOT DEFINED PETSC_ARCH OR PETSC_ARCH STREQUAL "")
-    set(PETSC_ARCH "PETSC_ARCH-NOTFOUND" CACHE STRING "PETSc architecture (e.g., arch-linux-c-debug)")
-    message(WARNING "PETSC_ARCH is not set! Please specify the correct PETSc build architecture.")
+# A set PETSC_DIR is searched exclusively (a system PETSc must not win).
+# An empty PETSC_ARCH denotes a prefix install.
+if(PETSC_DIR)
+    set(_petsc_inc_args HINTS ${PETSC_DIR}/${PETSC_ARCH}/include ${PETSC_DIR}/include NO_DEFAULT_PATH)
+    set(_petsc_lib_args HINTS ${PETSC_DIR}/${PETSC_ARCH}/lib ${PETSC_DIR}/lib NO_DEFAULT_PATH)
+else()
+    set(_petsc_inc_args PATHS ${INCLUDE_INSTALL_DIR})
+    set(_petsc_lib_args PATHS ${LIB_INSTALL_DIR})
 endif()
 
 unset(PETSC_INCLUDES CACHE)
@@ -22,14 +27,12 @@ unset(PETSC_INCLUDE_ARCH CACHE)
 
 find_path(PETSC_INCLUDE_SRC
     NAMES petsc.h
-    PATHS ${PETSC_DIR}/include
-    ${INCLUDE_INSTALL_DIR}
+    ${_petsc_inc_args}
     )
 
 find_path(PETSC_INCLUDE_ARCH
     NAMES petscconf.h
-    PATHS ${PETSC_DIR}/${PETSC_ARCH}/include
-    ${INCLUDE_INSTALL_DIR}
+    ${_petsc_inc_args}
     )
 
 set(PETSC_INCLUDES ${PETSC_INCLUDE_SRC} ${PETSC_INCLUDE_ARCH} CACHE PATH "")
@@ -41,11 +44,11 @@ MESSAGE(STATUS "Found PETSc include: ${PETSC_INCLUDES}")
   
 find_library(PETSC_LIBRARY
     NAMES petsc
-    PATHS ${PETSC_DIR}/${PETSC_ARCH}/lib ${LIB_INSTALL_DIR}
+    ${_petsc_lib_args}
     )
   
 include(FindPackageHandleStandardArgs)
-find_package_handle_standard_args(PETSc DEFAULT_MSG PETSC_LIBRARY PETSC_INCLUDES)
+find_package_handle_standard_args(PETSc DEFAULT_MSG PETSC_LIBRARY PETSC_INCLUDE_SRC PETSC_INCLUDE_ARCH)
 
 mark_as_advanced(PETSC_INCLUDES PETSC_LIBRARY)
 
