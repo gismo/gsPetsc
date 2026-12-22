@@ -17,19 +17,10 @@
 
 #include <gsCore/gsLinearAlgebra.h>
 #include <gsParallel/gsMpi.h>
-#include <gsParallel/gsOpenMP.h>
 
 #include <petscksp.h>
 
-#include <algorithm>
 #include <atomic>
-#include <cmath>
-#include <cstdint>
-#include <limits>
-#include <sstream>
-#include <string>
-#include <type_traits>
-#include <vector>
 
 namespace gismo
 {
@@ -200,7 +191,7 @@ public:
     ///
     /// \a Layout is duck-typed: it must offer \c commSize and, for both
     /// \c rows and \c cols, the members \c nLocal, \c nOwned, \c globalStart,
-    /// \c globalSize and \c l2g (a std::vector of 64-bit integers), as
+    /// \c globalSize and \c l2g (a std::vector<std::int64_t>), as
     /// gsSystemLayout does; nothing else is read. The indices of the insertion
     /// members are local: rows in <tt>[0, rows.nLocal)</tt>, columns in
     /// <tt>[0, cols.nLocal)</tt>.
@@ -221,109 +212,11 @@ public:
     template <class Layout>
     void setLayout(const Layout & layout, index_t numRhs = 1)
     {
-        GISMO_ENSURE(numRhs == 1,
-                     "gsPetscBackend::setLayout: " << numRhs << " right-hand sides requested, but "
-                     "this back-end holds exactly one.");
-        // The communicator size is the same on all ranks: the refusal needs no reduction.
-        GISMO_ENSURE(layout.commSize == m_comm.size(),
-                     "gsPetscBackend::setLayout: the layout is distributed over a communicator "
-                     "of size " << layout.commSize << ", but this back-end lives on one of size "
-                     << m_comm.size() << ".");
-
-        // Rank-local checks: they make no collective call and never throw.
-        std::ostringstream os;
-        const std::int64_t maxInt = std::numeric_limits<PetscInt>::max();
-        const std::int64_t maxLoc = std::min<std::int64_t>(maxInt, std::numeric_limits<std::int32_t>::max());
-        const std::int64_t nR = layout.rows.nLocal, nC = layout.cols.nLocal;
-        if (nR < 0 || nC < 0 || layout.rows.nOwned < 0 || layout.cols.nOwned < 0
-            || layout.rows.nOwned > nR || layout.cols.nOwned > nC)
-            os << "the local and owned sizes are inconsistent";
-        else if (nR > maxLoc || nC > maxLoc)
-            os << "a local size does not fit a 32-bit integer and PetscInt (max " << maxLoc << ")";
-        else if (layout.rows.globalSize > maxInt || layout.cols.globalSize > maxInt
-                 || layout.rows.globalSize < 0 || layout.cols.globalSize < 0)
-            os << "a global size does not fit PetscInt (max " << maxInt << ")";
-        else if (layout.rows.l2g.size() != static_cast<std::size_t>(nR)
-                 || layout.cols.l2g.size() != static_cast<std::size_t>(nC))
-            os << "l2g has the wrong size";
-        else
-        {
-            for (std::int64_t i = 0; i < nR && os.tellp() == std::streampos(0); ++i)
-            {
-                const std::int64_t g = layout.rows.l2g[static_cast<std::size_t>(i)];
-                if (g < 0 || g >= layout.rows.globalSize)
-                    os << "row index " << g << " of local row " << i << " is outside [0, "
-                       << layout.rows.globalSize << ")";
-            }
-            for (std::int64_t l = 0; l < nC && os.tellp() == std::streampos(0); ++l)
-            {
-                const std::int64_t g = layout.cols.l2g[static_cast<std::size_t>(l)];
-                if (g < 0 || g >= layout.cols.globalSize)
-                    os << "column index " << g << " of local column " << l << " is outside [0, "
-                       << layout.cols.globalSize << ")";
-            }
-        }
-        std::string err = os.str();
-
-        // Ownership checks. Collective: one exclusive scan and one sum of the owned
-        // counts (rows, cols), made on every rank even when the local checks failed.
-        std::int64_t owned[2] = { layout.rows.nOwned, layout.cols.nOwned };
-        std::int64_t before[2] = { 0, 0 }, total[2] = { owned[0], owned[1] };
-        MPI_Exscan(owned, before, 2, MPI_INT64_T, MPI_SUM, m_comm);
-        m_comm.sum(total, 2);
-        if (m_comm.rank() == 0)
-            before[0] = before[1] = 0; // undefined on rank 0 after MPI_Exscan
-        if (err.empty())
-        {
-            if (before[0] != layout.rows.globalStart || total[0] != layout.rows.globalSize
-                || before[1] != layout.cols.globalStart || total[1] != layout.cols.globalSize)
-                err = "the owned ranges are not contiguous in the rank order of this communicator "
-                      "or do not add up to the global sizes";
-        }
-        decide(err, "setLayout");
-
-        // Validated: from here on the held state is replaced.
-        destroyHeld();
-        m_contract = Contract::layout;
-        const PetscInt nRowLoc = static_cast<PetscInt>(layout.rows.nLocal);
-        const PetscInt nColLoc = static_cast<PetscInt>(layout.cols.nLocal);
-        m_nRowLocal = nRowLoc;
-        m_nColLocal = nColLoc;
-        m_nRowOwned = static_cast<PetscInt>(layout.rows.nOwned);
-        m_nColOwned = static_cast<PetscInt>(layout.cols.nOwned);
-        m_rowGlobal = static_cast<PetscInt>(layout.rows.globalSize);
-        m_colGlobal = static_cast<PetscInt>(layout.cols.globalSize);
-        m_rowStart  = static_cast<PetscInt>(layout.rows.globalStart);
-        m_colStart  = static_cast<PetscInt>(layout.cols.globalStart);
-        m_rowIds.assign(layout.rows.l2g.begin(), layout.rows.l2g.end());
-        m_colIds.assign(layout.cols.l2g.begin(), layout.cols.l2g.end());
-        m_ownedCols.clear();
-        for (PetscInt l = 0; l < nColLoc; ++l)
-        {
-            const std::int64_t g = layout.cols.l2g[static_cast<std::size_t>(l)];
-            if (layout.cols.globalStart <= g && g < layout.cols.globalStart + layout.cols.nOwned)
-                m_ownedCols.push_back(l);
-        }
-
-        // The Vecs get the ownership a MatCreateVecs() on the later Mat would give.
-        PetscCallAbort(m_comm, VecCreateMPI(m_comm, m_nRowOwned, m_rowGlobal, &m_b));
-        PetscCallAbort(m_comm, VecCreateMPI(m_comm, m_nColOwned, m_colGlobal, &m_x));
-
-        // A VecScatter and not a ghosted Vec: VecGhost puts the owned block first,
-        // but the local order interleaves owned and ghost indices. Scattering
-        // with INSERT_VALUES / SCATTER_FORWARD puts entry l2g[l] of a Vec with the
-        // column layout at position l, ghosts included.
-        {
-            IS is = nullptr;
-            PetscCallAbort(m_comm, ISCreateGeneral(PETSC_COMM_SELF, nColLoc, m_colIds.data(),
-                                                   PETSC_COPY_VALUES, &is));
-            PetscCallAbort(m_comm, VecCreateSeq(PETSC_COMM_SELF, nColLoc, &m_xseq));
-            PetscCallAbort(m_comm, VecScatterCreate(m_x, is, m_xseq, nullptr, &m_scatter));
-            PetscCallAbort(m_comm, ISDestroy(&is));
-        }
-
-        m_rhsLoc.assign(static_cast<std::size_t>(nRowLoc), T(0));
-        resetPatternLists();
+        initLayout(static_cast<int>(layout.commSize),
+                   IndexPart{layout.rows.nLocal, layout.rows.nOwned, layout.rows.globalStart,
+                             layout.rows.globalSize, layout.rows.l2g},
+                   IndexPart{layout.cols.nLocal, layout.cols.nOwned, layout.cols.globalStart,
+                             layout.cols.globalSize, layout.cols.l2g}, numRhs);
     }
 
     /// @brief Merges the index blocks announced by pushPattern() into the
@@ -471,20 +364,22 @@ public:
 private:
     enum class Contract { none, layout };
 
+    // The rows or the columns of a layout, independent of the layout's type.
+    struct IndexPart
+    {
+        std::int64_t nLocal, nOwned, globalStart, globalSize;
+        const std::vector<std::int64_t> & l2g;
+    };
+
+    // Implements setLayout().
+    void initLayout(int commSize, const IndexPart & rows, const IndexPart & cols, index_t numRhs);
+
     // Adds val to an entry that other threads may update concurrently.
     template<typename U, typename std::enable_if<gismo::is_autodiff_type<U>::value, int>::type = 0>
-    static void atomicAdd(U & target, const U val)
-    {
-#       pragma omp critical(gsPetscBackend_accumulate)
-        target += val;
-    }
+    static void atomicAdd(U & target, const U val);
 
     template<typename U, typename std::enable_if<!gismo::is_autodiff_type<U>::value, int>::type = 0>
-    static void atomicAdd(U & target, const U val)
-    {
-#       pragma omp atomic update
-        target += val;
-    }
+    static void atomicAdd(U & target, const U val);
 
     // Mark the matrix values, respectively the right-hand side, pending; they read first
     // so that the common case writes nothing to the shared cache line.
