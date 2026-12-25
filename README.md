@@ -31,6 +31,18 @@ As given in CMakeList.txt:
 ### Adding unittests <a name="subparagraph3"></a>
 - TODO
 
+## gsPetscBackend
+
+`#include <gsPetsc/gsPetscBackend.h>`: a distributed linear system on PETSc. An assembler pushes element matrices
+and vectors into it from all OpenMP threads; it stores them in a PETSc AIJ Mat and Vec and solves with a KSP that is
+configured through the PETSc options database (`-ksp_type`, `-pc_type`, ...).
+
+- `T` must be `PetscScalar`, and PETSc must be initialised before construction. Destroy the back-end before
+  `PetscFinalize()`.
+- `solve()` returns whether the KSP converged, the same on every rank. An error inside PETSc aborts every rank.
+- The Mat, its pattern and the KSP are kept when only values change. See the class documentation for the full contract,
+  the memory use and what is not implemented yet.
+
 ## Frequently asked questions <a name="faq"></a>
 - Dependency of other submodules (TODO)
 - What happens when stable gets a PR and my module is not anymore working?
